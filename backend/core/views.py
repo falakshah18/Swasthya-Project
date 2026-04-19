@@ -11,8 +11,10 @@ from typing import Any
 
 import pandas as pd
 from django.http import JsonResponse
-from django.shortcuts import render
+from django.shortcuts import render, redirect, get_object_or_404
+from django.contrib.auth import authenticate, login
 from django.contrib.auth.decorators import login_required
+from django.views.decorators.csrf import ensure_csrf_cookie
 from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_GET, require_POST
 from sklearn.ensemble import RandomForestClassifier
@@ -1613,6 +1615,7 @@ def api_profile_update(request):
         print(f"Profile update error: {e}")
     return redirect('home')
 
+@ensure_csrf_cookie
 def home(request):
     lang_payload = {
         "ui": UI_TEXT,
@@ -1635,7 +1638,6 @@ def detect_language_from_text(text: str, default_lang: str) -> str:
     return default_lang
 
 @require_POST
-@csrf_exempt
 def api_chat(request):
     payload = json.loads(request.body.decode("utf-8"))
     message = payload.get("message", "").strip()
@@ -1671,7 +1673,7 @@ def api_chat(request):
                             f"AI Assessment: {reply.get('reason', '')}\n\n"
                             f"Please check on them immediately or arrange for emergency services (108).\n\n"
                             f"Thank you,\nSwasthyaSaathi System",
-                    from_email="alerts@swasthyasaathi.local",
+                    from_email=getattr(settings, "DEFAULT_FROM_EMAIL", "noreply@swasthyasaathi.local"),
                     recipient_list=[patient.emergency_email],
                     fail_silently=True,
                 )
@@ -1742,8 +1744,7 @@ def whatsapp_webhook(request):
 
 
 def export_patients_csv(request):
-    # Enforce admin dashboard authentication
-    if not request.session.get("is_custom_admin"):
+    if not (request.user.is_authenticated and (request.user.is_staff or request.user.is_superuser or getattr(request.user, "user_type", "") == "admin")):
         return redirect("admin_login")
         
     response = HttpResponse(content_type='text/csv')
@@ -1927,7 +1928,11 @@ def api_facilities(request):
 
 @require_GET
 def api_patients(request):
-    """Return patients from DB."""
+    """Return patients from DB (ASHA/Admin only)."""
+    if not request.user.is_authenticated:
+        return JsonResponse({"error": "Authentication required", "patients": []}, status=401)
+    if not (request.user.is_staff or request.user.is_superuser or getattr(request.user, "user_type", "") in ("asha", "admin")):
+        return JsonResponse({"error": "ASHA or Admin access required", "patients": []}, status=403)
     from core.models import Patient
     patients = Patient.objects.select_related('user').order_by('-created_at')
     result = []
@@ -1947,9 +1952,12 @@ def api_patients(request):
 
 
 @require_POST
-@csrf_exempt
 def api_patients_add(request):
-    """Add a patient to the DB (creates a User + Patient record)."""
+    """Add a patient to the DB (ASHA/Admin only)."""
+    if not request.user.is_authenticated:
+        return JsonResponse({"error": "Authentication required"}, status=401)
+    if not (request.user.is_staff or request.user.is_superuser or getattr(request.user, "user_type", "") in ("asha", "admin")):
+        return JsonResponse({"error": "ASHA or Admin access required"}, status=403)
     from core.models import User, Patient
     import uuid
     data = json.loads(request.body.decode("utf-8"))
@@ -2006,27 +2014,22 @@ def api_patients_add(request):
     except Exception as e:
         return JsonResponse({"error": str(e)}, status=400)
 
-@csrf_exempt
 def admin_login_view(request):
     if request.method == "POST":
         u = request.POST.get("username", "").strip()
         p = request.POST.get("password", "").strip()
-        if u == "admin" and p == "admin":
+        user = authenticate(request, username=u, password=p)
+        if user is not None and (user.is_staff or user.is_superuser or getattr(user, "user_type", "") == "admin"):
+            login(request, user)
             request.session['is_custom_admin'] = True
-            from django.shortcuts import redirect
             return redirect('admin_dashboard')
-        else:
-            from django.shortcuts import render
-            return render(request, "core/admin_login.html", {"error": "Invalid admin credentials"})
-            
-    from django.shortcuts import render
+        return render(request, "core/admin_login.html", {"error": "Invalid admin credentials or insufficient permissions."})
+
     return render(request, "core/admin_login.html")
 
 
 def admin_dashboard(request):
-    # Verify the user has passed the custom manual admin gate
-    if not request.session.get('is_custom_admin'):
-        from django.shortcuts import redirect
+    if not (request.user.is_authenticated and (request.user.is_staff or request.user.is_superuser or getattr(request.user, "user_type", "") == "admin")):
         return redirect('admin_login')
 
     from core.models import Patient
@@ -2084,9 +2087,13 @@ def admin_dashboard(request):
 
 @require_GET
 def api_medicines(request):
-    """Return medicine reminders from DB, falling back to defaults."""
+    """Return medicine reminders for authenticated user, or public medicine reference list."""
     from core.models import MedicineReminder, Medicine, MedicineIntake
-    reminders = MedicineReminder.objects.select_related('medicine').filter(is_active=True).order_by('next_dose')
+    if not request.user.is_authenticated:
+        return JsonResponse({"medicines": [], "auth_required": True}, status=401)
+    reminders = MedicineReminder.objects.select_related('medicine').filter(
+        is_active=True, patient__user=request.user
+    ).order_by('next_dose')
     if reminders.exists():
         result = []
         for r in reminders:
@@ -2110,12 +2117,13 @@ def api_medicines(request):
 
 
 @require_POST
-@csrf_exempt
 def api_medicine_toggle(request, medicine_id: int):
-    """Toggle medicine reminder taken status."""
+    """Toggle medicine reminder taken status for the authenticated user."""
+    if not request.user.is_authenticated:
+        return JsonResponse({"error": "Authentication required"}, status=401)
     from core.models import MedicineReminder, MedicineIntake
     try:
-        reminder = MedicineReminder.objects.get(id=medicine_id)
+        reminder = MedicineReminder.objects.get(id=medicine_id, patient__user=request.user)
         last_intake = MedicineIntake.objects.filter(reminder=reminder).order_by('-taken_at').first()
         currently_taken = last_intake.was_taken if last_intake else False
         MedicineIntake.objects.create(reminder=reminder, was_taken=not currently_taken)
@@ -2130,7 +2138,6 @@ def api_medicine_toggle(request, medicine_id: int):
         return JsonResponse({"error": "Medicine not found"}, status=404)
 
 @login_required
-@csrf_exempt
 def api_profile_medicines(request):
     """Manage personalized custom medicines."""
     try:
@@ -2184,7 +2191,6 @@ def api_profile_medicines(request):
 
 @login_required
 @require_POST
-@csrf_exempt
 def api_emergency_sos(request):
     try:
         profile = request.user.patient_profile

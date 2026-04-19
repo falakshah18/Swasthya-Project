@@ -1,3 +1,18 @@
+function getCookie(name) {
+  let cookieValue = null;
+  if (document.cookie && document.cookie !== '') {
+    const cookies = document.cookie.split(';');
+    for (let i = 0; i < cookies.length; i++) {
+      const cookie = cookies[i].trim();
+      if (cookie.substring(0, name.length + 1) === (name + '=')) {
+        cookieValue = decodeURIComponent(cookie.substring(name.length + 1));
+        break;
+      }
+    }
+  }
+  return cookieValue;
+}
+
 const payload = JSON.parse(document.getElementById('lang-data').textContent);
 const state = { language: 'en', facilitiesFilter: 'all' };
 
@@ -60,7 +75,7 @@ function addSystemGreeting() {
   document.getElementById('chat-messages').innerHTML = '';
   fetch('/api/chat/', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'application/json', 'X-CSRFToken': getCookie('csrftoken') },
     body: JSON.stringify({ message: '/clear_session', language: state.language })
   }).catch(() => {});
   addMessage(t('chat_greeting'), 'ai');
@@ -211,7 +226,7 @@ async function sendMessage(text) {
   try {
     const res = await fetch('/api/chat/', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', 'X-CSRFToken': getCookie('csrftoken') },
       body: JSON.stringify({ message: text, language: state.language, lat: state.lat, lng: state.lng })
     });
     if (!res.ok) throw new Error('HTTP ' + res.status);
@@ -307,6 +322,10 @@ async function loadPatients() {
   list.innerHTML = '<p class="loading-text">Loading…</p>';
   try {
     const res = await fetch('/api/patients/');
+    if (res.status === 401 || res.status === 403) {
+      list.innerHTML = '<p class="loading-text">Sign in as an ASHA Worker or Admin to view and manage patient records.</p>';
+      return;
+    }
     const data = await res.json();
     list.innerHTML = '';
     document.getElementById('stat-total').textContent = data.patients.length;
@@ -339,9 +358,9 @@ async function addPatient() {
   const name = document.getElementById('patient-name').value.trim();
   if (!name) { alert('Please enter patient name.'); return; }
   try {
-    await fetch('/api/patients/add/', {
+    const res = await fetch('/api/patients/add/', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', 'X-CSRFToken': getCookie('csrftoken') },
       body: JSON.stringify({
         name: name,
         age: document.getElementById('patient-age').value,
@@ -352,6 +371,11 @@ async function addPatient() {
         priority: document.getElementById('patient-priority').value
       })
     });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      alert(err.error || 'ASHA Worker or Admin sign-in required to add patients.');
+      return;
+    }
     ['patient-name','patient-age','patient-gender','patient-village','patient-phone','patient-condition'].forEach(id => { document.getElementById(id).value = ''; });
     loadPatients();
   } catch(e) { alert('Could not add patient.'); }
@@ -387,7 +411,7 @@ async function loadMedicines() {
       card.querySelector('.toggle-btn').onclick = async () => {
         await fetch('/api/profile/medicines/', { 
             method: 'PUT',
-            headers: { 'Content-Type': 'application/json' },
+            headers: { 'Content-Type': 'application/json', 'X-CSRFToken': getCookie('csrftoken') },
             body: JSON.stringify({id: m.id})
         });
         loadMedicines();
@@ -397,7 +421,7 @@ async function loadMedicines() {
         if(confirm("Delete this medicine?")) {
             await fetch('/api/profile/medicines/', { 
                 method: 'DELETE',
-                headers: { 'Content-Type': 'application/json' },
+                headers: { 'Content-Type': 'application/json', 'X-CSRFToken': getCookie('csrftoken') },
                 body: JSON.stringify({id: m.id})
             });
             loadMedicines();
@@ -426,7 +450,7 @@ async function submitCustomMedicine() {
     try {
         await fetch('/api/profile/medicines/', {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: { 'Content-Type': 'application/json', 'X-CSRFToken': getCookie('csrftoken') },
             body: JSON.stringify({
                 id: document.getElementById('edit-med-id').value,
                 name: document.getElementById('new-med-name').value,
@@ -475,7 +499,7 @@ async function triggerSOS(phoneNumber) {
     try {
         const response = await fetch('/api/emergency/sos/', {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: { 'Content-Type': 'application/json', 'X-CSRFToken': getCookie('csrftoken') },
             body: JSON.stringify(payload)
         });
         
